@@ -1,0 +1,922 @@
+--!strict
+
+local PathfindingService = game:GetService("PathfindingService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+
+local GameConfig = require(ReplicatedStorage.Shared.GameConfig)
+local Maid = require(ReplicatedStorage.Shared.Maid)
+local InventorySystem = require(script.Parent.InventorySystem)
+local ReviveSystem = require(script.Parent.ReviveSystem)
+
+local MonsterConfig = GameConfig.Monster
+local NavConfig = GameConfig.MonsterNavigation
+local JumpscareConfig = GameConfig.Jumpscare
+local Attributes = GameConfig.Names.Attributes
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local JumpscareRemote = Remotes:WaitForChild(GameConfig.Remotes.Jumpscare) :: RemoteEvent
+local MonsterAttackHit = Remotes:WaitForChild(GameConfig.Remotes.MonsterAttackHit) :: RemoteEvent
+local TriggerUVFlash = Remotes:WaitForChild(GameConfig.Remotes.TriggerUVFlash) :: RemoteEvent
+local NotifyRemote = Remotes:WaitForChild(GameConfig.Remotes.Notify) :: RemoteEvent
+local ModelsFolder = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Models")
+local SoundsFolder = ReplicatedStorage:WaitForChild("Assets"):WaitForChild("Sounds")
+local DoorSounds = SoundsFolder:WaitForChild("Door")
+local FootstepSounds = SoundsFolder:WaitForChild("Footsteps")
+local ItemSounds = SoundsFolder:WaitForChild("Items")
+local ScareSounds = SoundsFolder:WaitForChild("Scare")
+
+type MonsterState = "Patrol" | "Chase" | "Search"
+export type MonsterProfile = "Stalker" | "BlindMonster"
+
+local MonsterAgent = {}
+MonsterAgent.__index = MonsterAgent
+
+export type MonsterAgent = typeof(setmetatable({} :: {
+	Model: Model,
+	Humanoid: Humanoid,
+	Root: BasePart,
+	State: MonsterState,
+	Target: Player?,
+	LastSeenPosition: Vector3?,
+	LastSeenTime: number,
+	LastAttackTime: number,
+	LastJumpscareTime: number,
+	WaypointIndex: number,
+	Waypoints: { Vector3 },
+	AllowedPlayers: { [Player]: boolean }?,
+	Path: Path,
+	RayParams: RaycastParams,
+	Maid: Maid.Maid,
+	Alive: boolean,
+	Profile: MonsterProfile,
+	SpeedMult: number,
+	DetectMult: number,
+	CooldownMult: number,
+	NextWindupTime: number,
+	WindupUntil: number,
+	DashUntil: number,
+	FrozenUntil: number,
+	BashDoor: Instance?,
+	BashUntil: number,
+	ListenPlayer: Player?,
+	ListenFrontPos: Vector3?,
+	ListenUntil: number,
+	IgnoredHiders: { [Player]: number },
+}, MonsterAgent))
+
+local doorBashHandler: ((Instance, Vector3) -> ())? = nil
+local getHidingNearHandler: ((Vector3, number) -> (Player?, Vector3?))? = nil
+local forceExitHideHandler: ((Player) -> ())? = nil
+
+local function collectWaypointsFrom(mapFolder: Instance): { Vector3 }
+	local wpFolder = mapFolder:FindFirstChild("Waypoints")
+	if not wpFolder then
+		return {}
+	end
+	local list: { { Name: string, Position: Vector3 } } = {}
+	for _, child in wpFolder:GetChildren() do
+		if child:IsA("BasePart") then
+			table.insert(list, { Name = child.Name, Position = child.Position })
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.Name < b.Name
+	end)
+	local positions: { Vector3 } = {}
+	for _, entry in list do
+		table.insert(positions, entry.Position)
+	end
+	return positions
+end
+
+local function getAliveCharacter(player: Player, allowDowned: boolean?): (Model?, Humanoid?, BasePart?)
+	if player:GetAttribute(Attributes.IsHiding) == true then
+		return nil, nil, nil
+	end
+	if not allowDowned and player:GetAttribute(Attributes.IsDowned) == true then
+		return nil, nil, nil
+	end
+	local character = player.Character
+	if not character then
+		return nil, nil, nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or humanoid.Health <= 0 or not root or not root:IsA("BasePart") then
+		return nil, nil, nil
+	end
+	return character, humanoid, root
+end
+
+function MonsterAgent.new(
+	model: Model,
+	waypoints: { Vector3 },
+	allowedPlayers: { [Player]: boolean }?,
+	difficulty: string?,
+	profile: MonsterProfile?
+): MonsterAgent?
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	local root = model:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root or not root:IsA("BasePart") then
+		return nil
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { model }
+
+	local path = PathfindingService:CreatePath({
+		AgentRadius = NavConfig.AgentRadius,
+		AgentHeight = NavConfig.AgentHeight,
+		AgentCanJump = false,
+		WaypointSpacing = NavConfig.WaypointSpacing,
+	})
+
+	local maid = Maid.new()
+	local self: MonsterAgent = setmetatable({
+		Model = model,
+		Humanoid = humanoid,
+		Root = root,
+		State = "Patrol" :: MonsterState,
+		Target = nil,
+		LastSeenPosition = nil,
+		LastSeenTime = 0,
+		LastAttackTime = 0,
+		LastJumpscareTime = 0,
+		WaypointIndex = 1,
+		Waypoints = waypoints,
+		AllowedPlayers = allowedPlayers,
+		Path = path,
+		RayParams = rayParams,
+		Maid = maid,
+		Alive = true,
+		Profile = profile or "Stalker",
+		SpeedMult = if difficulty == "Nightmare" then 1.0 else 1.0,
+		DetectMult = if difficulty == "Nightmare" then GameConfig.Difficulty.Nightmare.MonsterDetectionMultiplier else 1,
+		CooldownMult = if difficulty == "Nightmare" then GameConfig.Difficulty.Nightmare.MonsterCooldownMultiplier else 1,
+		NextWindupTime = os.clock() + math.random(20, 30),
+		WindupUntil = 0,
+		DashUntil = 0,
+		FrozenUntil = 0,
+		BashDoor = nil,
+		BashUntil = 0,
+		ListenPlayer = nil,
+		ListenFrontPos = nil,
+		ListenUntil = 0,
+		IgnoredHiders = {},
+	}, MonsterAgent)
+
+	humanoid.WalkSpeed = MonsterConfig.PatrolSpeed
+	pcall(function()
+		root:SetNetworkOwner(nil)
+	end)
+
+	maid:GiveTask(model)
+	maid:GiveTask(model.AncestryChanged:Connect(function(_, parent: Instance?)
+		if not parent then
+			self:Destroy()
+		end
+	end))
+
+	maid:GiveTask(task.spawn(function()
+		self:_loop()
+	end))
+
+	return self
+end
+
+function MonsterAgent._canSee(self: MonsterAgent, player: Player, character: Model, targetRoot: BasePart): boolean
+	if self.Profile == "BlindMonster" then
+		return false
+	end
+	local toTarget = targetRoot.Position - self.Root.Position
+	local distance = toTarget.Magnitude
+	local flashOn = player:GetAttribute(Attributes.FlashlightOn) == true
+	local crouched = player:GetAttribute(Attributes.IsCrouching) == true
+	local prone = player:GetAttribute(Attributes.IsProne) == true
+	local maxSight = MonsterConfig.DetectionRadius * self.DetectMult
+	if flashOn then
+		maxSight += 14
+	elseif prone then
+		maxSight = 9 * self.DetectMult
+	elseif crouched then
+		maxSight = 12 * self.DetectMult
+	end
+	if distance > maxSight or distance < 0.001 then
+		return false
+	end
+	local direction = toTarget.Unit
+	local halfCone = math.cos(math.rad(MonsterConfig.SightAngle * 0.5))
+	if self.Root.CFrame.LookVector:Dot(direction) < halfCone then
+		return false
+	end
+	local origin = self.Root.Position + Vector3.new(0, 1.5, 0)
+	local result = Workspace:Raycast(origin, targetRoot.Position - origin, self.RayParams)
+	return result == nil or result.Instance:IsDescendantOf(character)
+end
+
+function MonsterAgent._canHear(self: MonsterAgent, player: Player, humanoid: Humanoid, targetRoot: BasePart): boolean
+	local dist = (targetRoot.Position - self.Root.Position).Magnitude
+	local crouched = player:GetAttribute(Attributes.IsCrouching) == true
+	local prone = player:GetAttribute(Attributes.IsProne) == true
+	if prone then
+		return false
+	end
+	if self.Profile == "BlindMonster" then
+		if crouched then
+			return false
+		end
+		local horizSpeed = Vector3.new(targetRoot.AssemblyLinearVelocity.X, 0, targetRoot.AssemblyLinearVelocity.Z).Magnitude
+		local isAirborne = humanoid.FloorMaterial == Enum.Material.Air
+		if not isAirborne and horizSpeed < 1.2 then
+			return false
+		end
+		if isAirborne then
+			return dist <= MonsterConfig.BlindJumpHearing * self.DetectMult
+		end
+		if player:GetAttribute(Attributes.IsSprinting) == true then
+			return dist <= MonsterConfig.BlindSprintHearing * self.DetectMult
+		end
+		return dist <= MonsterConfig.BlindWalkHearing * self.DetectMult
+	end
+	if crouched then
+		return dist <= 4
+	end
+	if player:GetAttribute(Attributes.IsSprinting) == true then
+		return dist <= MonsterConfig.HearingRadius * self.DetectMult
+	end
+	return dist <= 11 * self.DetectMult
+end
+
+function MonsterAgent._scanPlayers(self: MonsterAgent): (Player?, Vector3?)
+	local closestPlayer: Player? = nil
+	local closestPos: Vector3? = nil
+	local closestDist = math.huge
+
+	for _, player in Players:GetPlayers() do
+		if self.AllowedPlayers and not self.AllowedPlayers[player] then
+			continue
+		end
+		local character, humanoid, root = getAliveCharacter(player, true)
+		if character and humanoid and root then
+			local dist = (root.Position - self.Root.Position).Magnitude
+			if dist < closestDist and (self:_canSee(player, character, root) or self:_canHear(player, humanoid, root)) then
+				closestDist = dist
+				closestPlayer = player
+				closestPos = root.Position
+			end
+		end
+	end
+
+	return closestPlayer, closestPos
+end
+
+function MonsterAgent.OnNoise(self: MonsterAgent, position: Vector3, loudness: number, sourcePlayer: Player?)
+	if not self.Alive then
+		return
+	end
+	local range = if self.Profile == "BlindMonster" then loudness * self.DetectMult else loudness * 0.45 * self.DetectMult
+	if (position - self.Root.Position).Magnitude > range then
+		return
+	end
+	if sourcePlayer and self.AllowedPlayers and not self.AllowedPlayers[sourcePlayer] then
+		return
+	end
+	self.LastSeenPosition = position
+	self.LastSeenTime = os.clock()
+	if sourcePlayer then
+		self.Target = sourcePlayer
+	end
+	if self.Profile == "BlindMonster" and self.State ~= "Chase" then
+		local growl = self.Root:FindFirstChild("BlindGrowl")
+		if growl and growl:IsA("Sound") and not growl.IsPlaying then
+			growl:Play()
+		end
+	end
+	self.State = "Chase"
+	self.Model:SetAttribute("MonsterState", "Chase")
+end
+
+function MonsterAgent._tryAttack(self: MonsterAgent, player: Player, humanoid: Humanoid, targetRoot: BasePart): boolean
+	local now = os.clock()
+	if now - self.LastAttackTime < MonsterConfig.AttackCooldown * self.CooldownMult then
+		return false
+	end
+	local flatDist = Vector3.new(targetRoot.Position.X - self.Root.Position.X, 0, targetRoot.Position.Z - self.Root.Position.Z).Magnitude
+	local dy = math.abs(targetRoot.Position.Y - self.Root.Position.Y)
+	if flatDist > MonsterConfig.AttackRange or dy > 7.5 then
+		return false
+	end
+
+	self.LastAttackTime = now
+	-- Turn monster toward victim on horizontal plane for a clean direct axe cleave
+	local lookPos = Vector3.new(targetRoot.Position.X, self.Root.Position.Y, targetRoot.Position.Z)
+	if (lookPos - self.Root.Position).Magnitude > 0.2 then
+		self.Root.CFrame = CFrame.lookAt(self.Root.Position, lookPos)
+	end
+
+	local prevSeq = self.Model:GetAttribute("AttackSeq")
+	local nextSeq = (if typeof(prevSeq) == "number" then prevSeq else 0) + 1
+	self.Model:SetAttribute("AttackSeq", nextSeq)
+	self.Model:SetAttribute("AttackSwingTime", Workspace:GetServerTimeNow())
+
+	local whoosh = self.Root:FindFirstChild("AxeWhoosh")
+	if whoosh and whoosh:IsA("Sound") then
+		whoosh.PlaybackSpeed = 0.85 + math.random() * 0.2
+		whoosh:Play()
+	end
+
+	task.delay(0.24, function()
+		if not self.Alive or not self.Model.Parent or not player.Parent then
+			return
+		end
+		local _, curHum, curRoot = getAliveCharacter(player, true)
+		if not curHum or not curRoot then
+			return
+		end
+		local hitDist = Vector3.new(curRoot.Position.X - self.Root.Position.X, 0, curRoot.Position.Z - self.Root.Position.Z).Magnitude
+		if hitDist > MonsterConfig.AttackRange + 3.0 then
+			return
+		end
+
+		local impact = self.Root:FindFirstChild("AxeImpact")
+		if impact and impact:IsA("Sound") then
+			impact.PlaybackSpeed = 0.68 + math.random() * 0.14
+			impact:Play()
+		end
+		MonsterAttackHit:FireClient(player, self.Model)
+		ReviveSystem.OnMonsterHit(player, self.Model)
+	end)
+	return true
+end
+
+function MonsterAgent._moveToward(self: MonsterAgent, destination: Vector3)
+	if (destination - self.Root.Position).Magnitude <= 15 then
+		self.Humanoid:MoveTo(destination)
+		return
+	end
+	local ok = pcall(function()
+		self.Path:ComputeAsync(self.Root.Position, destination)
+	end)
+	if not ok or self.Path.Status ~= Enum.PathStatus.Success then
+		self.Humanoid:MoveTo(destination)
+		return
+	end
+	local waypoints = self.Path:GetWaypoints()
+	for index = 2, #waypoints do
+		local pos = waypoints[index].Position
+		if (pos - self.Root.Position).Magnitude > NavConfig.WaypointSkipDistance then
+			self.Humanoid:MoveTo(pos)
+			return
+		end
+	end
+	self.Humanoid:MoveTo(destination)
+end
+
+function MonsterAgent._findClosedDoorAhead(self: MonsterAgent, goalPos: Vector3): Instance?
+	local flatDir = Vector3.new(goalPos.X - self.Root.Position.X, 0, goalPos.Z - self.Root.Position.Z)
+	if flatDir.Magnitude < 0.1 then
+		return nil
+	end
+	local res = Workspace:Raycast(self.Root.Position, flatDir.Unit * 5.8, self.RayParams)
+	if not res then
+		return nil
+	end
+	local node: Instance? = res.Instance
+	while node and node ~= Workspace do
+		if (node:IsA("Model") or node:IsA("BasePart")) and node:HasTag(GameConfig.Names.Tags.Door) then
+			if node:GetAttribute(Attributes.IsOpen) ~= true then
+				return node
+			end
+			return nil
+		end
+		node = node.Parent
+	end
+	return nil
+end
+
+function MonsterAgent._step(self: MonsterAgent)
+	local now = os.clock()
+
+	if now < self.FrozenUntil then
+		self.Humanoid.WalkSpeed = 0
+		self.Humanoid:MoveTo(self.Root.Position)
+		self.Model:SetAttribute("MonsterPhaseFX", "Frozen")
+		return
+	end
+
+	-- 0. Immediate Melee Proximity Attack: NEVER stand next to a player without swinging!
+	for _, player in Players:GetPlayers() do
+		if self.AllowedPlayers and not self.AllowedPlayers[player] then
+			continue
+		end
+		local _, pHum, pRoot = getAliveCharacter(player, true)
+		if pHum and pRoot then
+			local flatDist = Vector3.new(pRoot.Position.X - self.Root.Position.X, 0, pRoot.Position.Z - self.Root.Position.Z).Magnitude
+			local dy = math.abs(pRoot.Position.Y - self.Root.Position.Y)
+			if flatDist <= MonsterConfig.AttackRange and dy <= 7.5 then
+				self.Target = player
+				self.LastSeenPosition = pRoot.Position
+				self.LastSeenTime = now
+				self.State = "Chase"
+				self.Model:SetAttribute("MonsterState", "Chase")
+				self:_tryAttack(player, pHum, pRoot)
+				self.Humanoid:MoveTo(pRoot.Position)
+				break
+			end
+		end
+	end
+
+	-- 1. Active Door Bash (1.5s windup & smash open with axe)
+	if self.BashDoor then
+		if now < self.BashUntil then
+			self.Humanoid.WalkSpeed = 0
+			self.Humanoid:MoveTo(self.Root.Position)
+			return
+		end
+		local doorToOpen = self.BashDoor
+		self.BashDoor = nil
+		if doorToOpen.Parent and doorBashHandler then
+			doorBashHandler(doorToOpen, self.Root.Position)
+			local dPos = if doorToOpen:IsA("BasePart") then doorToOpen.Position else (doorToOpen :: Model):GetPivot().Position
+			MonsterAttackHit:FireAllClients("DoorBash", dPos)
+		end
+	end
+
+	-- 2. Active Locker Listening Tension (2.5s stop & listen at hiding locker)
+	if self.ListenPlayer and self.ListenFrontPos then
+		local hider = self.ListenPlayer
+		if not hider.Parent or hider:GetAttribute(Attributes.IsHiding) ~= true then
+			self.ListenPlayer = nil
+			self.ListenFrontPos = nil
+			self.ListenUntil = 0
+		else
+			local distToFront = (self.ListenFrontPos - self.Root.Position).Magnitude
+			if self.ListenUntil == 0 then
+				if distToFront <= 4.2 then
+					self.ListenUntil = now + 2.5
+					self.Humanoid.WalkSpeed = 0
+					self.Humanoid:MoveTo(self.Root.Position)
+					self.Model:SetAttribute("MonsterPhaseFX", "Listen")
+					local growl = self.Root:FindFirstChild("BlindGrowl")
+					if growl and growl:IsA("Sound") and not growl.IsPlaying then
+						growl.PlaybackSpeed = 0.42
+						growl:Play()
+					end
+				else
+					self.Humanoid.WalkSpeed = MonsterConfig.PatrolSpeed * 1.15
+					self:_moveToward(self.ListenFrontPos)
+				end
+				return
+			elseif now < self.ListenUntil then
+				self.Humanoid.WalkSpeed = 0
+				self.Humanoid:MoveTo(self.Root.Position)
+				self.Model:SetAttribute("MonsterPhaseFX", "Listen")
+				return
+			else
+				-- Listening finished: check if player held their breath!
+				local heldBreath = hider:GetAttribute("IsHoldingBreath") == true
+				self.ListenPlayer = nil
+				self.ListenFrontPos = nil
+				self.ListenUntil = 0
+				self.Model:SetAttribute("MonsterPhaseFX", "")
+				if heldBreath then
+					self.IgnoredHiders[hider] = now + 12.0
+					self.Target = nil
+					self.State = "Patrol"
+				else
+					if forceExitHideHandler then
+						forceExitHideHandler(hider)
+					end
+					self.Model:SetAttribute("AttackSwingTime", Workspace:GetServerTimeNow())
+					local impact = self.Root:FindFirstChild("AxeImpact")
+					if impact and impact:IsA("Sound") then
+						impact:Play()
+					end
+					MonsterAttackHit:FireClient(hider, self.Model)
+					ReviveSystem.OnMonsterHit(hider, self.Model)
+					self.IgnoredHiders[hider] = now + 6.0
+				end
+				return
+			end
+		end
+	end
+
+	-- Check if any hiding player is within 18 studs -> trigger locker tension listen
+	if getHidingNearHandler then
+		local nearHider, frontPos = getHidingNearHandler(self.Root.Position, 18)
+		if nearHider and frontPos and (self.IgnoredHiders[nearHider] or 0) <= now then
+			self.ListenPlayer = nearHider
+			self.ListenFrontPos = frontPos
+			self.ListenUntil = 0
+			self.State = "Search"
+			self.Humanoid.WalkSpeed = MonsterConfig.PatrolSpeed * 1.15
+			self:_moveToward(frontPos)
+			return
+		end
+	end
+
+	local detectedPlayer, detectedPos = self:_scanPlayers()
+
+	if detectedPlayer and detectedPos then
+		self.Target = detectedPlayer
+		self.LastSeenPosition = detectedPos
+		self.LastSeenTime = now
+		if self.Profile == "BlindMonster" and self.State ~= "Chase" then
+			local growl = self.Root:FindFirstChild("BlindGrowl")
+			if growl and growl:IsA("Sound") and not growl.IsPlaying then
+				growl:Play()
+			end
+		end
+		self.State = "Chase"
+	end
+	self.Model:SetAttribute("MonsterState", self.State)
+
+	local rage = Workspace:GetAttribute("SpeedrunMode") == true
+	self.Model:SetAttribute("RageMode", rage)
+	local rageSpeedMult = if rage then MonsterConfig.RageSpeedMultiplier else 1.0
+
+	if self.State == "Chase" then
+		-- Clockwork Windup (2s) -> Dash (3s, +35% speed) every 20-30s while chasing
+		if now < self.WindupUntil then
+			self.Humanoid.WalkSpeed = 0
+			self.Humanoid:MoveTo(self.Root.Position)
+			self.Model:SetAttribute("MonsterPhaseFX", "Windup")
+			return
+		elseif self.WindupUntil > 0 then
+			self.WindupUntil = 0
+			self.DashUntil = now + 3.0
+			self.NextWindupTime = now + math.random(20, 30)
+		elseif now >= self.NextWindupTime and now >= self.DashUntil then
+			self.WindupUntil = now + 2.0
+			self.Humanoid.WalkSpeed = 0
+			self.Humanoid:MoveTo(self.Root.Position)
+			self.Model:SetAttribute("MonsterPhaseFX", "Windup")
+			local growl = self.Root:FindFirstChild("BlindGrowl")
+			if growl and growl:IsA("Sound") then
+				growl.PlaybackSpeed = 0.62
+				growl:Play()
+			end
+			return
+		end
+
+		local isDashing = now < self.DashUntil
+		self.Model:SetAttribute("MonsterPhaseFX", if isDashing then "Dash" else "")
+		local dashMult = if isDashing then 1.35 else 1.0
+		local chaseBonus = if self.Profile == "BlindMonster" then 2.0 elseif self.DetectMult > 1 then 1.0 else 0.5
+		self.Humanoid.WalkSpeed = (GameConfig.Player.SprintSpeed + chaseBonus) * rageSpeedMult * dashMult
+		local target = self.Target
+		local _, targetHumanoid, targetRoot = if target then getAliveCharacter(target, true) else nil, nil, nil
+		if self.Profile == "BlindMonster" then
+			local noisePos = self.LastSeenPosition
+			if noisePos and (now - self.LastSeenTime) <= MonsterConfig.LoseTargetTime then
+				if target and targetHumanoid and targetRoot then
+					local quiet = target:GetAttribute(Attributes.IsCrouching) == true
+						or target:GetAttribute(Attributes.IsProne) == true
+						or (targetHumanoid.FloorMaterial ~= Enum.Material.Air
+							and Vector3.new(targetRoot.AssemblyLinearVelocity.X, 0, targetRoot.AssemblyLinearVelocity.Z).Magnitude < 1.2)
+					if not quiet or (now - self.LastSeenTime) < 1.2 then
+						self:_tryAttack(target, targetHumanoid, targetRoot)
+					end
+				end
+				if (noisePos - self.Root.Position).Magnitude <= NavConfig.PatrolReachDistance then
+					self.Target = nil
+					self.LastSeenPosition = nil
+					self.State = "Patrol"
+				else
+					self:_moveToward(noisePos)
+					return
+				end
+			else
+				self.Target = nil
+				self.LastSeenPosition = nil
+				self.State = "Patrol"
+			end
+		elseif target and targetHumanoid and targetRoot then
+			if (now - self.LastSeenTime) <= MonsterConfig.LoseTargetTime then
+				self:_tryAttack(target, targetHumanoid, targetRoot)
+				local chaseTargetPos = if (targetRoot.Position - self.Root.Position).Magnitude <= 15
+					then targetRoot.Position
+					else (self.LastSeenPosition or targetRoot.Position)
+				local blockedDoor = self:_findClosedDoorAhead(chaseTargetPos)
+				if blockedDoor then
+					self.BashDoor = blockedDoor
+					self.BashUntil = now + 1.5
+					self.Humanoid.WalkSpeed = 0
+					self.Humanoid:MoveTo(self.Root.Position)
+					self.Model:SetAttribute("AttackSwingTime", Workspace:GetServerTimeNow())
+					local whoosh = self.Root:FindFirstChild("AxeWhoosh")
+					if whoosh and whoosh:IsA("Sound") then whoosh:Play() end
+					task.delay(0.25, function()
+						if self.Alive and self.Root.Parent then
+							local impact = self.Root:FindFirstChild("AxeImpact")
+							if impact and impact:IsA("Sound") then impact:Play() end
+							local dPos = if blockedDoor:IsA("BasePart") then blockedDoor.Position else (blockedDoor :: Model):GetPivot().Position
+							MonsterAttackHit:FireAllClients("DoorBash", dPos)
+						end
+					end)
+					return
+				end
+				self:_moveToward(chaseTargetPos)
+				return
+			end
+			self.Target = nil
+			self.State = if self.LastSeenPosition then "Search" else "Patrol"
+		else
+			self.Target = nil
+			self.State = if self.LastSeenPosition then "Search" else "Patrol"
+		end
+	end
+
+	self.Model:SetAttribute("MonsterPhaseFX", "")
+	if self.State == "Search" then
+		self.Humanoid.WalkSpeed = MonsterConfig.PatrolSpeed * self.SpeedMult * rageSpeedMult
+		local searchPos = self.LastSeenPosition
+		if not searchPos or (searchPos - self.Root.Position).Magnitude <= NavConfig.PatrolReachDistance then
+			self.LastSeenPosition = nil
+			self.State = "Patrol"
+		else
+			self:_moveToward(searchPos)
+			return
+		end
+	end
+
+	self.Humanoid.WalkSpeed = MonsterConfig.PatrolSpeed * self.SpeedMult
+	if #self.Waypoints == 0 then
+		return
+	end
+
+	local goal = self.Waypoints[self.WaypointIndex]
+	if (goal - self.Root.Position).Magnitude <= NavConfig.PatrolReachDistance then
+		self.WaypointIndex = (self.WaypointIndex % #self.Waypoints) + 1
+		goal = self.Waypoints[self.WaypointIndex]
+	end
+	self:_moveToward(goal)
+end
+
+function MonsterAgent._loop(self: MonsterAgent)
+	while self.Alive and self.Model.Parent do
+		self:_step()
+		task.wait(MonsterConfig.PathRecomputeInterval)
+	end
+end
+
+function MonsterAgent.Destroy(self: MonsterAgent)
+	if not self.Alive then
+		return
+	end
+	self.Alive = false
+	self.Maid:DoCleaning()
+end
+
+local MonsterAI = {}
+
+local activeAgents: { MonsterAgent } = {}
+local roundMonsterMaid = Maid.new()
+
+function MonsterAI.DespawnAll()
+	for _, agent in activeAgents do
+		agent:Destroy()
+	end
+	table.clear(activeAgents)
+	roundMonsterMaid:DoCleaning()
+end
+
+function MonsterAI.ExecuteTimeoutPlayers(players: { Player })
+	local primaryAgent = activeAgents[1]
+	local monsterModel: Model? = if primaryAgent then primaryAgent.Model else nil
+	for _, player in players do
+		if not player.Parent then
+			continue
+		end
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if hum and hum.Health > 0 and root and root:IsA("BasePart") then
+			if monsterModel and monsterModel.Parent then
+				local inFront = root.Position + root.CFrame.LookVector * 3.5
+				monsterModel:PivotTo(CFrame.lookAt(inFront, root.Position))
+				local growl = monsterModel:FindFirstChild("BlindGrowl", true)
+				if growl and growl:IsA("Sound") then
+					growl:Play()
+				end
+			end
+			JumpscareRemote:FireClient(player, monsterModel)
+			task.delay(0.45, function()
+				if hum.Parent and hum.Health > 0 then
+					hum.Health = 0
+				end
+			end)
+		end
+	end
+end
+
+function MonsterAI.SetDoorBashHandler(fn: (Instance, Vector3) -> ())
+	doorBashHandler = fn
+end
+
+function MonsterAI.SetHidingHandlers(getNearFn: (Vector3, number) -> (Player?, Vector3?), forceExitFn: (Player) -> ())
+	getHidingNearHandler = getNearFn
+	forceExitHideHandler = forceExitFn
+end
+
+function MonsterAI.ReportNoise(position: Vector3, loudness: number, sourcePlayer: Player?)
+	for _, agent in activeAgents do
+		agent:OnNoise(position, loudness, sourcePlayer)
+	end
+end
+
+function MonsterAI.GetActiveMonsters(): { { Model: Model, Root: BasePart } }
+	local list: { { Model: Model, Root: BasePart } } = {}
+	for _, agent in activeAgents do
+		if agent.Alive and agent.Model.Parent and agent.Root.Parent then
+			table.insert(list, { Model = agent.Model, Root = agent.Root })
+		end
+	end
+	return list
+end
+
+function MonsterAI.FreezeMonster(targetModel: Model?, duration: number): boolean
+	local now = os.clock()
+	for _, agent in activeAgents do
+		if agent.Alive and (targetModel == nil or agent.Model == targetModel) then
+			agent.FrozenUntil = math.max(agent.FrozenUntil, now + duration)
+			agent.WindupUntil = 0
+			agent.DashUntil = 0
+			agent.Humanoid.WalkSpeed = 0
+			agent.Humanoid:MoveTo(agent.Root.Position)
+			agent.Model:SetAttribute("MonsterPhaseFX", "Frozen")
+			local malf = agent.Root:FindFirstChild("MalfunctionSound")
+			if malf and malf:IsA("Sound") then
+				malf:Play()
+			end
+			return true
+		end
+	end
+	return false
+end
+
+function MonsterAI.SpawnForMap(mapFolder: Instance, allowedPlayers: { [Player]: boolean }?, difficulty: string?): Model?
+	MonsterAI.DespawnAll()
+	local mapId = mapFolder:GetAttribute("MapId")
+	local profile: MonsterProfile = if mapId == "Map2_Bunker" or mapFolder.Name == "Map2_Bunker" then "BlindMonster" else "Stalker"
+	local templateName = if profile == "BlindMonster" then "Monster_Bunker" else "Monster_Hospital"
+	local fallbackName = if profile == "BlindMonster" then "BlindMonster" else "ShadowStalker"
+	local template = ModelsFolder:FindFirstChild(templateName) or ModelsFolder:FindFirstChild(fallbackName) or ModelsFolder:FindFirstChild("ShadowStalker")
+	if not template or not template:IsA("Model") then
+		return nil
+	end
+	local waypoints = collectWaypointsFrom(mapFolder)
+	if #waypoints == 0 then
+		return nil
+	end
+
+	local clone = template:Clone()
+	clone:AddTag(GameConfig.Names.Tags.Monster)
+	clone:SetAttribute("MonsterProfile", profile)
+	clone:SetAttribute("MonsterState", "Patrol")
+
+	local root = clone:FindFirstChild("HumanoidRootPart")
+	if root and root:IsA("BasePart") then
+		local creakTpl = DoorSounds:FindFirstChild("Creak")
+		if creakTpl and creakTpl:IsA("Sound") then
+			local growl = creakTpl:Clone()
+			growl.Name = "BlindGrowl"
+			growl.PlaybackSpeed = if profile == "BlindMonster" then 0.36 else 0.44
+			growl.Volume = 1.15
+			growl.RollOffMaxDistance = 85
+			local rev = Instance.new("ReverbSoundEffect")
+			rev.DecayTime = 2.4
+			rev.Parent = growl
+			growl.Parent = root
+		end
+
+		local openTpl = DoorSounds:FindFirstChild("Open")
+		if openTpl and openTpl:IsA("Sound") then
+			local whoosh = openTpl:Clone()
+			whoosh.Name = "AxeWhoosh"
+			whoosh.PlaybackSpeed = 1.35
+			whoosh.Volume = 1.1
+			whoosh.RollOffMaxDistance = 65
+			whoosh.Parent = root
+		end
+
+		local impactTpl = ScareSounds:FindFirstChild("JumpscareAlt") or DoorSounds:FindFirstChild("Close")
+		if impactTpl and impactTpl:IsA("Sound") then
+			local impact = impactTpl:Clone()
+			impact.Name = "AxeImpact"
+			impact.PlaybackSpeed = 0.68
+			impact.Volume = 1.25
+			impact.RollOffMaxDistance = 75
+			impact.Parent = root
+		end
+
+		local stepTpl = FootstepSounds:FindFirstChild("Concrete1")
+		if stepTpl and stepTpl:IsA("Sound") then
+			local stepSnd = stepTpl:Clone()
+			stepSnd.Name = "MonsterStep"
+			stepSnd.PlaybackSpeed = 0.45
+			stepSnd.Volume = 1.15
+			stepSnd.RollOffMaxDistance = 70
+			local rev = Instance.new("ReverbSoundEffect")
+			rev.DecayTime = 1.8
+			rev.Parent = stepSnd
+			stepSnd.Parent = root
+		end
+
+		local tickTpl = ItemSounds:FindFirstChild("FlashlightClick")
+		if tickTpl and tickTpl:IsA("Sound") then
+			local tickSnd = tickTpl:Clone()
+			tickSnd.Name = "ClockworkTick"
+			tickSnd.PlaybackSpeed = 1.65
+			tickSnd.Volume = 0.35
+			tickSnd.RollOffMaxDistance = 55
+			tickSnd.Parent = root
+		end
+
+		local rattleTpl = DoorSounds:FindFirstChild("LockedRattle") or DoorSounds:FindFirstChild("Creak")
+		if rattleTpl and rattleTpl:IsA("Sound") then
+			local malf = rattleTpl:Clone()
+			malf.Name = "MalfunctionSound"
+			malf.PlaybackSpeed = 0.55
+			malf.Volume = 1.15
+			malf.RollOffMaxDistance = 70
+			malf.Parent = root
+		end
+	end
+
+	local spawnMarker = mapFolder:FindFirstChild("MonsterSpawn")
+	local spawnPos = if spawnMarker and spawnMarker:IsA("BasePart")
+		then spawnMarker.Position
+		else waypoints[math.max(1, math.floor(#waypoints * 0.6))]
+	clone:PivotTo(CFrame.new(spawnPos + Vector3.new(0, 3.8, 0)))
+	clone.Parent = Workspace
+
+	local agent = MonsterAgent.new(clone, waypoints, allowedPlayers, difficulty, profile)
+	if agent then
+		table.insert(activeAgents, agent)
+	end
+	return clone
+end
+
+function MonsterAI.Start()
+	InventorySystem.RegisterUse("EMPDevice", function(player: Player): boolean
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not root or not root:IsA("BasePart") then
+			return false
+		end
+		local dropPos = root.Position + root.CFrame.LookVector * 2.5 - Vector3.new(0, 2.6, 0)
+		local tpl = ModelsFolder:FindFirstChild("EMPDevice")
+		local empModel: Model
+		if tpl and tpl:IsA("Model") then
+			empModel = tpl:Clone()
+		else
+			empModel = Instance.new("Model")
+			local p = Instance.new("Part")
+			p.Name = "Base"
+			p.Size = Vector3.new(1.2, 0.5, 1.2)
+			p.Color = Color3.fromRGB(62, 185, 255)
+			p.Material = Enum.Material.Neon
+			p.Anchored = true
+			p.CanCollide = false
+			p.Parent = empModel
+			empModel.PrimaryPart = p
+		end
+		empModel.Name = "DeployedEMP"
+		empModel:PivotTo(CFrame.new(dropPos))
+		empModel.Parent = Workspace
+		roundMonsterMaid:GiveTask(empModel)
+
+		NotifyRemote:FireClient(player, "EMP Cihazı yere yerleştirildi!")
+
+		roundMonsterMaid:GiveTask(task.spawn(function()
+			local deadline = os.clock() + 90
+			while empModel.Parent and os.clock() < deadline do
+				if Workspace:GetAttribute("MatchPhase") ~= "InProgress" then
+					break
+				end
+				for _, entry in MonsterAI.GetActiveMonsters() do
+					if (entry.Root.Position - dropPos).Magnitude <= 10 then
+						MonsterAI.FreezeMonster(entry.Model, 6)
+						TriggerUVFlash:FireAllClients(dropPos + Vector3.new(0, 1.5, 0), true)
+						NotifyRemote:FireAllClients("EMP PATLADI! Canavar 6 saniyeliğine kilitlendi!")
+						if empModel.Parent then
+							empModel:Destroy()
+						end
+						return
+					end
+				end
+				task.wait(0.2)
+			end
+			if empModel.Parent then
+				empModel:Destroy()
+			end
+		end))
+		return true
+	end)
+end
+
+return MonsterAI
